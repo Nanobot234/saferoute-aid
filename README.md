@@ -2,6 +2,12 @@
 
 SafeRoute Aid turns a field report into a structured hazard, applies a safety penalty to a road graph, and draws a truck-safe alternative route. It is intentionally a decision-support prototype: it never claims a route is verified safe.
 
+## Why this project
+
+When a disaster or conflict hits, the map changes faster than navigation apps do. Roads flood, bridges fail and checkpoints appear, and the first people to know are usually locals and drivers who report it in a text message. For a humanitarian team, missing one of those messages can mean a truck of food or medicine gets stuck, or a driver is sent into danger.
+
+SafeRoute Aid exists to close that gap. It uses those field reports to flag hazards and suggest a safer route within the dispatcher's workflow, while keeping a human in charge of confirming what is true before any route changes.
+
 ## Run it
 
 ```bash

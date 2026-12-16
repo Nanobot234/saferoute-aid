@@ -1,0 +1,7 @@
+streamlit>=1.37
+networkx>=3.3
+folium>=0.17
+streamlit-folium>=0.22
+osmnx>=1.9
+openai>=1.40
+python-dotenv>=1.0

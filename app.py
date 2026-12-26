@@ -5,10 +5,8 @@ confirmation*. No report changes a route until its point has been reviewed.
 """
 from __future__ import annotations
 
-import json
 import os
-import re
-from dataclasses import asdict, dataclass
+from dataclasses import asdict
 from typing import Any
 
 import folium
@@ -17,43 +15,20 @@ import streamlit as st
 from dotenv import load_dotenv
 from streamlit_folium import st_folium
 
+from hazard_extraction import (
+    Hazard,
+    dispatch_sms,
+    parse_locally,
+    parse_with_llm,
+    place_name,
+    routing_decision,
+)
+
 load_dotenv()
-
-
-@dataclass
-class Hazard:
-    location: str
-    hazard: str
-    passable_by_truck: bool
-    severity: str
-    confidence: str = "low"
 
 
 SEVERITY_COST = {"low": 400, "medium": 1_500, "high": 5_000, "critical": 1_000_000}
 EXAMPLE = "Avoid the main dirt path south of Village X. Heavy flooding turned it into a river; big trucks will get stuck."
-
-
-def parse_locally(text: str, location_hint: str) -> Hazard:
-    """Transparent offline fallback; output must always be reviewed."""
-    lower = text.lower()
-    hazard = next((x for x in ["flooding", "bridge damage", "blockade", "landslide", "fighting", "washout"] if x in lower), "unknown")
-    severity = "critical" if any(x in lower for x in ["impassable", "stuck", "river", "collapsed", "blocked"]) else "high" if any(x in lower for x in ["heavy", "avoid", "danger"]) else "medium"
-    passable = not any(x in lower for x in ["impassable", "stuck", "avoid", "blocked", "collapsed"])
-    match = re.search(r"(?:south|north|east|west|near|at|of)\s+([A-Z][\w -]{2,40})", text)
-    return Hazard(match.group(0) if match else location_hint, hazard, passable, severity, "rule-based")
-
-
-def parse_with_llm(text: str, location_hint: str) -> Hazard:
-    from openai import OpenAI
-
-    prompt = f"""Extract a road hazard from this field report. Return only JSON with keys location, hazard, passable_by_truck, severity. Severity must be low, medium, high, or critical. If location is vague, use this dispatch-area hint: {location_hint!r}. Report: {text!r}"""
-    response = OpenAI().chat.completions.create(
-        model=os.getenv("OPENAI_MODEL", "gpt-4o-mini"),
-        messages=[{"role": "system", "content": "You extract logistics hazards. Never invent certainty."}, {"role": "user", "content": prompt}],
-        response_format={"type": "json_object"}, temperature=0,
-    )
-    data = json.loads(response.choices[0].message.content or "{}")
-    return Hazard(str(data.get("location", location_hint)), str(data.get("hazard", "unknown")), bool(data.get("passable_by_truck", False)), str(data.get("severity", "high")).lower(), "LLM extraction — review required")
 
 
 def demo_graph() -> nx.MultiDiGraph:
@@ -94,21 +69,26 @@ def graph_center(graph: nx.MultiDiGraph) -> tuple[float, float]:
     return (sum(data["y"] for _, data in nodes) / len(nodes), sum(data["x"] for _, data in nodes) / len(nodes))
 
 
-def geocode_candidate(location: str, dispatch_area: str, graph: nx.MultiDiGraph) -> tuple[float, float, str]:
+def geocode_candidate(location: str, dispatch_area: str, graph: nx.MultiDiGraph, location_found: bool = True) -> tuple[float, float, str]:
     """Return a suggested point, never a confirmed point.
 
     Geocoders often cannot resolve phrases such as 'south of Village X', so the
     map center is an explicit fallback rather than a misleading road match.
     """
+    if not location_found:
+        lat, lon = graph_center(graph)
+        return lat, lon, "No location found in the report; centered on dispatch area. Set the point before confirming."
     try:
         import osmnx as ox
 
-        cleaned = re.sub(r"^(north|south|east|west|near|at|of)\s+", "", location, flags=re.I).strip()
+        cleaned = place_name(location)
         queries = [f"{cleaned}, {dispatch_area}", location, dispatch_area]
         for query in queries:
             try:
                 lat, lon = ox.geocode(query)
-                return float(lat), float(lon), f"Geocoded from: {query}"
+                if query == dispatch_area:
+                    return float(lat), float(lon), "Could not geocode the reported location; showing the dispatch area. Set the point before confirming."
+                return float(lat), float(lon), f"Geocoded from: {query}. Any distance or direction in the report is NOT applied."
             except Exception:
                 continue
     except ImportError:
@@ -196,10 +176,13 @@ if st.button("1. Extract report & suggest location", type="primary"):
             candidate_lon = graph.nodes["Flooded crossing"]["x"]
             candidate_note = "Offline demo: placed at the known demo flooded crossing"
         else:
-            candidate_lat, candidate_lon, candidate_note = geocode_candidate(hazard.location, dispatch_area, graph)
+            candidate_lat, candidate_lon, candidate_note = geocode_candidate(hazard.location, dispatch_area, graph, hazard.location_found)
         st.session_state.case = {"hazard": asdict(hazard), "source": source, "dispatch_area": dispatch_area, "origin_query": origin_query, "destination_query": destination_query, "candidate_note": candidate_note}
         st.session_state.confirmed_lat = candidate_lat
         st.session_state.confirmed_lon = candidate_lon
+        # A new report must never inherit the previous report's route or verification.
+        st.session_state.pop("route_result", None)
+        st.session_state.case_id = st.session_state.get("case_id", 0) + 1
     except Exception as exc:
         st.error(f"Could not load the road network: {exc}")
 
@@ -216,6 +199,8 @@ except Exception as exc:
 
 hazard = Hazard(**case["hazard"])
 st.subheader("2. Review and confirm the report location")
+if hazard.needs_review:
+    st.error("NEEDS REVIEW: " + "; ".join(hazard.review_reasons or ["not yet assessed"]))
 st.json(asdict(hazard))
 st.warning(case["candidate_note"])
 st.caption("Click the map to move the candidate point, or enter precise coordinates. Confirming here is required before a hazard affects routing.")
@@ -233,6 +218,19 @@ with left:
 with right:
     confirmed_lon = st.number_input("Confirmed longitude", value=float(st.session_state.confirmed_lon), format="%.6f")
 
+verified = st.checkbox(
+    "I have independently verified that this hazard is present",
+    key=f"verified_{st.session_state.get('case_id', 0)}",
+    on_change=lambda: st.session_state.pop("route_result", None),
+)
+severity, passable = routing_decision(hazard, verified)
+if severity is None:
+    st.info("The report suggests the road is clear, so no penalty will be applied unless you verify a hazard.")
+elif not verified:
+    st.info(f"Unverified: only a precautionary '{severity}' penalty will be applied. The road is not blocked, and the route may still use it.")
+else:
+    st.info(f"A '{severity}' penalty will be applied to roads at the confirmed point.")
+
 if st.button("3. Confirm location & calculate safe route", type="primary"):
     try:
         hazard_node = nearest_node(graph, confirmed_lat, confirmed_lon)
@@ -243,9 +241,9 @@ if st.button("3. Confirm location & calculate safe route", type="primary"):
             destination_lat, destination_lon = resolve_place(case["destination_query"], graph)
             origin, destination = nearest_node(graph, origin_lat, origin_lon), nearest_node(graph, destination_lat, destination_lon)
         baseline = nx.shortest_path(graph, origin, destination, weight="length")
-        changed = apply_hazard(graph, hazard_node, hazard.severity, hazard.passable_by_truck)
+        changed = 0 if severity is None else apply_hazard(graph, hazard_node, severity, passable)
         safe = nx.shortest_path(graph, origin, destination, weight="weight")
-        st.session_state.route_result = {"hazard_node": hazard_node, "baseline": baseline, "safe": safe, "origin": origin, "destination": destination, "changed": changed, "confirmed": (confirmed_lat, confirmed_lon)}
+        st.session_state.route_result = {"hazard_node": hazard_node, "baseline": baseline, "safe": safe, "origin": origin, "destination": destination, "changed": changed, "confirmed": (confirmed_lat, confirmed_lon), "verified": verified}
     except Exception as exc:
         st.error(f"Could not calculate a route: {exc}")
 
@@ -253,7 +251,7 @@ result = st.session_state.get("route_result")
 if result:
     normal_km = route_length(graph, result["baseline"], "length") / 1000
     safe_km = route_length(graph, result["safe"], "length") / 1000
-    st.subheader("Confirmed safety-weighted route")
+    st.subheader("Safety-weighted route (location confirmed)")
     map_left, details = st.columns([2, 1])
     with map_left:
         st_folium(draw_map(graph, result["confirmed"], result["baseline"], result["safe"], result["origin"], result["destination"]), height=520, use_container_width=True, key="route_map", returned_objects=[])
@@ -262,4 +260,7 @@ if result:
         st.metric("Safe route distance", f"{safe_km:.1f} km", f"{safe_km - normal_km:+.1f} km vs. fastest")
         st.caption(f"Applied risk penalty to {result['changed']} connected road segments.")
         st.subheader("Compact dispatch SMS")
-        st.code(f"SAFEROUTE: Avoid confirmed {hazard.hazard} point. Use safety route; {safe_km:.1f} km. Confirm locally before movement.", language=None)
+        passes_point = result["hazard_node"] in result["safe"]
+        if passes_point:
+            st.warning("This route still passes through the reported point.")
+        st.code(dispatch_sms(hazard, result["verified"], safe_km, passes_point), language=None)

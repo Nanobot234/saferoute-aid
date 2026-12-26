@@ -15,6 +15,7 @@ import streamlit as st
 from dotenv import load_dotenv
 from streamlit_folium import st_folium
 
+import theme
 from hazard_extraction import (
     Hazard,
     dispatch_sms,
@@ -129,15 +130,15 @@ def route_points(graph: nx.MultiDiGraph, route: list[Any]) -> list[tuple[float, 
     return points
 
 
-def draw_map(graph: nx.MultiDiGraph, candidate: tuple[float, float], baseline: list[Any] | None = None, safe: list[Any] | None = None, origin: Any | None = None, destination: Any | None = None) -> folium.Map:
+def draw_map(graph: nx.MultiDiGraph, candidate: tuple[float, float], baseline: list[Any] | None = None, safe: list[Any] | None = None, origin: Any | None = None, destination: Any | None = None, kind: str = "unknown") -> folium.Map:
     m = folium.Map(location=candidate, zoom_start=14, tiles="OpenStreetMap")
-    folium.Marker(candidate, icon=folium.Icon(color="red", icon="warning-sign"), tooltip="Hazard candidate — confirm before routing").add_to(m)
+    folium.Marker(candidate, icon=folium.Icon(color=theme.HAZARDS.get(kind, theme.OTHER)[2], icon=theme.HAZARDS.get(kind, theme.OTHER)[1], prefix="fa"), tooltip="Hazard candidate — confirm before routing").add_to(m)
     if baseline:
-        folium.PolyLine(route_points(graph, baseline), color="#64748b", weight=5, opacity=.75, tooltip="Distance-only route").add_to(m)
+        folium.PolyLine(route_points(graph, baseline), color="#B94A32", weight=5, opacity=.75, tooltip="Distance-only route").add_to(m)
     if safe:
-        folium.PolyLine(route_points(graph, safe), color="#15803d", weight=6, opacity=.9, tooltip="Safety-weighted route").add_to(m)
+        folium.PolyLine(route_points(graph, safe), color="#17694B", weight=6, opacity=.9, tooltip="Safety-weighted route").add_to(m)
     if origin is not None:
-        folium.Marker((graph.nodes[origin]["y"], graph.nodes[origin]["x"]), tooltip="Origin", icon=folium.Icon(color="blue")).add_to(m)
+        folium.Marker((graph.nodes[origin]["y"], graph.nodes[origin]["x"]), tooltip="Origin", icon=folium.Icon(color="black")).add_to(m)
     if destination is not None:
         folium.Marker((graph.nodes[destination]["y"], graph.nodes[destination]["x"]), tooltip="Destination", icon=folium.Icon(color="green")).add_to(m)
     return m
@@ -150,11 +151,20 @@ def get_graph(source: str, dispatch_area: str) -> nx.MultiDiGraph:
 
 
 st.set_page_config(page_title="SafeRoute Aid", page_icon="🚚", layout="wide")
-st.title("🚚 SafeRoute Aid")
-st.caption("Human-in-the-loop routing support — a report never changes a route until a dispatcher confirms its location.")
+st.markdown(theme.CSS, unsafe_allow_html=True)
+st.markdown(theme.HERO, unsafe_allow_html=True)
+overview = st.empty()
+history = st.session_state.setdefault("history", [])
+
+
+def show_overview() -> None:
+    overview.markdown(theme.overview(history), unsafe_allow_html=True)
+
 
 with st.sidebar:
-    st.header("Dispatch settings")
+    st.header("SafeRoute Aid")
+    st.markdown(theme.NAV, unsafe_allow_html=True)
+    st.subheader("Dispatch settings")
     source = st.radio("Road network", ["OpenStreetMap (live)", "Offline demo"], index=0)
     dispatch_area = st.text_input("Dispatch area", "Kampala, Uganda", help="Use a city, district, or small municipality to keep the download manageable.")
     origin_query = st.text_input("Origin", "Kampala, Uganda")
@@ -162,6 +172,7 @@ with st.sidebar:
     use_llm = st.toggle("Use LLM extraction", value=False, disabled=not bool(os.getenv("OPENAI_API_KEY")))
     st.caption("Live OSM needs an internet connection. Offline demo works without one.")
 
+st.header("Report a hazard", anchor="report")
 report = st.text_area("Incoming SMS / field report", EXAMPLE, height=110)
 if st.button("1. Extract report & suggest location", type="primary"):
     try:
@@ -170,43 +181,54 @@ if st.button("1. Extract report & suggest location", type="primary"):
         st.warning(f"LLM unavailable; used local parser instead. ({type(exc).__name__})")
         hazard = parse_locally(report, dispatch_area)
     try:
-        graph = get_graph(source, dispatch_area)
-        if source == "Offline demo":
-            candidate_lat = graph.nodes["Flooded crossing"]["y"]
-            candidate_lon = graph.nodes["Flooded crossing"]["x"]
-            candidate_note = "Offline demo: placed at the known demo flooded crossing"
-        else:
-            candidate_lat, candidate_lon, candidate_note = geocode_candidate(hazard.location, dispatch_area, graph, hazard.location_found)
+        with st.spinner("Reading the report and locating it..."):
+            graph = get_graph(source, dispatch_area)
+            if source == "Offline demo":
+                candidate_lat = graph.nodes["Flooded crossing"]["y"]
+                candidate_lon = graph.nodes["Flooded crossing"]["x"]
+                candidate_note = "Offline demo: placed at the known demo flooded crossing"
+            else:
+                candidate_lat, candidate_lon, candidate_note = geocode_candidate(hazard.location, dispatch_area, graph, hazard.location_found)
         st.session_state.case = {"hazard": asdict(hazard), "source": source, "dispatch_area": dispatch_area, "origin_query": origin_query, "destination_query": destination_query, "candidate_note": candidate_note}
         st.session_state.confirmed_lat = candidate_lat
         st.session_state.confirmed_lon = candidate_lon
         # A new report must never inherit the previous report's route or verification.
         st.session_state.pop("route_result", None)
         st.session_state.case_id = st.session_state.get("case_id", 0) + 1
+        status = "Resolved" if hazard.verification_status == "reported_clear" else "Unverified"
+        history.append({"id": st.session_state.case_id, "hazard": hazard.hazard, "location": hazard.location, "status": status})
+        st.toast("Report added. Review it below.", icon="📝")
     except Exception as exc:
         st.error(f"Could not load the road network: {exc}")
 
 case = st.session_state.get("case")
 if not case:
+    show_overview()
+    st.markdown(theme.steps(0), unsafe_allow_html=True)
     st.info("Start with a field report. The app will download the chosen real road network and propose a location for review.")
     st.stop()
 
 try:
     graph = get_graph(case["source"], case["dispatch_area"])
 except Exception as exc:
+    show_overview()
     st.error(f"Road graph unavailable: {exc}")
     st.stop()
 
 hazard = Hazard(**case["hazard"])
-st.subheader("2. Review and confirm the report location")
+st.header("Review and verify", anchor="review")
+progress = st.empty()
 if hazard.needs_review:
     st.error("NEEDS REVIEW: " + "; ".join(hazard.review_reasons or ["not yet assessed"]))
-st.json(asdict(hazard))
+st.markdown(f"**{theme.HAZARDS.get(hazard.hazard, theme.OTHER)[0]} {hazard.hazard.capitalize()}**, severity {hazard.severity}, confidence {hazard.confidence}")
+st.text(f"Location: {hazard.location}")
+with st.expander("Full extracted record"):
+    st.json(asdict(hazard))
 st.warning(case["candidate_note"])
 st.caption("Click the map to move the candidate point, or enter precise coordinates. Confirming here is required before a hazard affects routing.")
 
 candidate = (st.session_state.confirmed_lat, st.session_state.confirmed_lon)
-map_result = st_folium(draw_map(graph, candidate), height=450, use_container_width=True, key="location_review", returned_objects=["last_clicked"])
+map_result = st_folium(draw_map(graph, candidate, kind=hazard.hazard), height=450, use_container_width=True, key="location_review", returned_objects=["last_clicked"])
 if map_result and map_result.get("last_clicked"):
     st.session_state.confirmed_lat = float(map_result["last_clicked"]["lat"])
     st.session_state.confirmed_lon = float(map_result["last_clicked"]["lng"])
@@ -224,6 +246,12 @@ verified = st.checkbox(
     on_change=lambda: st.session_state.pop("route_result", None),
 )
 severity, passable = routing_decision(hazard, verified)
+for entry in history:
+    if entry["id"] == st.session_state.get("case_id"):
+        entry["status"] = "Verified" if verified else "Resolved" if hazard.verification_status == "reported_clear" else "Unverified"
+show_overview()
+if verified:
+    st.success("Marked as verified by you.", icon="✅")
 if severity is None:
     st.info("The report suggests the road is clear, so no penalty will be applied unless you verify a hazard.")
 elif not verified:
@@ -248,13 +276,15 @@ if st.button("3. Confirm location & calculate safe route", type="primary"):
         st.error(f"Could not calculate a route: {exc}")
 
 result = st.session_state.get("route_result")
+progress.markdown(theme.steps(4 if result else 3 if verified else 2), unsafe_allow_html=True)
 if result:
     normal_km = route_length(graph, result["baseline"], "length") / 1000
     safe_km = route_length(graph, result["safe"], "length") / 1000
-    st.subheader("Safety-weighted route (location confirmed)")
+    st.header("Safety-weighted route", anchor="route")
+    st.caption("Green: safety-weighted route. Coral: distance-only route.")
     map_left, details = st.columns([2, 1])
     with map_left:
-        st_folium(draw_map(graph, result["confirmed"], result["baseline"], result["safe"], result["origin"], result["destination"]), height=520, use_container_width=True, key="route_map", returned_objects=[])
+        st_folium(draw_map(graph, result["confirmed"], result["baseline"], result["safe"], result["origin"], result["destination"], hazard.hazard), height=520, use_container_width=True, key="route_map", returned_objects=[])
     with details:
         st.success(f"Confirmed point attached to road node {result['hazard_node']}.")
         st.metric("Safe route distance", f"{safe_km:.1f} km", f"{safe_km - normal_km:+.1f} km vs. fastest")

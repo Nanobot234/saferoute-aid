@@ -92,6 +92,10 @@ Optional checks: `pip install ruff mypy`, then `ruff check .` and `mypy app.py h
 
 The tests cover the parser, routing policy, model-output handling (with a fake client), the geocoding fallback (with a mock) and the Streamlit workflow on the offline demo graph. Live downloads, real geocoding, real OpenAI calls and map clicks are not tested.
 
+## Interface
+
+Styles live in `theme.py` and `.streamlit/config.toml`. Dashboard counts cover the current browser session only. Fonts load from Google Fonts, with system fallbacks offline.
+
 ## What this prototype proves
 
 - unstructured field report → structured hazard
